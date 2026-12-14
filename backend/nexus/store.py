@@ -121,20 +121,26 @@ class Store:
         doc={k:body.get(k,old.get(k,d)) for k,d in dict(name="",role="worker",description="",provider="none",model="",reasoning="",instructions="",enabled=True,project_id=None,config={}).items()}
         for k in ("name","role","provider","model","reasoning"):doc[k]=text(doc[k],k,160,k=="name")
         for k in ("description","instructions"):doc[k]=text(doc[k],k,24000)
-        if doc["provider"] not in {"none","builtin","openai","ollama"}:raise StoreError("Unsupported model provider")
+        if doc["provider"] not in {"none","builtin","openai","ollama","chatgpt_plan","codex"}:raise StoreError("Unsupported model provider")
         if type(doc["enabled"]) is not bool or not isinstance(doc["config"],dict):raise StoreError("Invalid agent configuration")
         if doc["project_id"] is not None:self.project(text(doc["project_id"],"project_id",64,True))
         if id and any(doc[k]!=old.get(k) for k in ("project_id","provider","model")):
             raise StoreError("Agent project, provider, and model cannot be changed; create a new agent and explicitly reassign",409)
         # Operator credentials, endpoints and arbitrary tools are never part of the agent's stored config.
-        allowed={"max_output_tokens","max_input_bytes","concurrency","max_attempts","max_delegation_depth","can_delegate","fallback_agent_id","criteria","failure_strategy","budget"}
+        allowed={"max_output_tokens","max_input_bytes","concurrency","max_attempts","max_delegation_depth","can_delegate","fallback_agent_id","criteria","failure_strategy","budget","tools","max_children"}
         if set(doc["config"])-allowed:raise StoreError("Unknown agent options; secrets and endpoint URLs must be configured on worker")
         for k,v in doc["config"].items():
             if k in {"criteria","failure_strategy","fallback_agent_id"}:text(v,k,500)
             elif k=="can_delegate":
-                if v is not False:raise StoreError("Worker delegation not enabled in this release")
+                if type(v) is not bool:raise StoreError("Invalid delegation setting")
             elif k=="max_delegation_depth":
-                if type(v) is not int or v!=0:raise StoreError("Worker delegation not enabled in this release")
+                if type(v) is not int or not 0<=v<=3:raise StoreError("Delegation depth must be 0–3")
+            elif k=="max_children":
+                if type(v) is not int or not 1<=v<=8:raise StoreError("Invalid max_children")
+            elif k=="tools":
+                allowed_tools={"project_status","task_status","checkpoint","delegate"}
+                if not isinstance(v,list) or len(v)>4 or any(not isinstance(t,str) or t not in allowed_tools for t in v):
+                    raise StoreError("Unsupported agent tool")
             elif type(v) not in (int,float) or not 0<=v<=1e8:raise StoreError(f"Invalid {k}")
         new=id or uuid4().hex
         with self.connection(True) as db:
@@ -197,7 +203,19 @@ class Store:
             if aid:
                 ag=self.agent(text(aid,"agent_id",64,True))
                 if ag["project_id"] not in (None,project):raise StoreError("Agent belongs to another project")
-            title=value[:80]; result={"text":value,"agent_id":aid,"sender":"owner"}
+            dialog=text(body.get("dialog","general"),"dialog",48,True)
+            attachment=body.get("attachment")
+            if attachment is not None:
+                if not isinstance(attachment,dict) or set(attachment)!={"name","text"}:
+                    raise StoreError("Invalid attachment")
+                name=text(attachment["name"],"attachment name",128,True)
+                content=text(attachment["text"],"attachment text",12000,True)
+                if "/" in name or "\\" in name or Path(name).suffix.lower() not in {".txt",".md",".csv",".json"}:
+                    raise StoreError("Only TXT, Markdown, CSV and JSON documents supported")
+                if "\x00" in content or len(content.encode())>12_288:raise StoreError("Attachment is not supported text or exceeds 12 KiB",413)
+                attachment={"name":name,"text":content}
+            title=value[:80]; result={"text":value,"agent_id":aid,"sender":"owner","dialog":dialog}
+            if attachment:result["attachment"]=attachment
         else:raise StoreError("Invalid item kind")
         new=id or uuid4().hex; stamp=now()
         with self.connection(True) as db:

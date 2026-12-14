@@ -337,6 +337,7 @@ class Queue:
             sql = """
                 SELECT t.id, t.attempts FROM queue_tasks t
                 WHERE t.state='queued' AND t.available_at<=? AND t.attempts<t.max_attempts
+                  AND json_extract(t.payload,'$.kind') IS NOT 'external'
                   AND (t.agent_id IS NULL OR t.agent_id=?)
                   AND NOT EXISTS (
                     SELECT 1 FROM queue_dependencies d JOIN queue_tasks p ON p.id=d.prerequisite_id
@@ -353,13 +354,15 @@ class Queue:
                 params.append(json.dumps(active_projects))
                 # Recheck persisted project status in the same write transaction as the lease.
                 sql += " AND EXISTS (SELECT 1 FROM nexus_projects np WHERE np.id=t.project_id AND json_extract(np.body,'$.status')='active')"
+                sql += " AND (SELECT count(*) FROM queue_tasks z WHERE z.project_id=t.project_id AND z.state='running')<4"
+                sql += " AND (t.agent_id IS NULL OR NOT EXISTS (SELECT 1 FROM queue_tasks z WHERE z.agent_id=t.agent_id AND z.state='running'))"
             if not builtins_only and agent_id is not None and active_projects is not None:
                 _integer(model_daily_cap, "model_daily_cap", 0, 10000)
                 sql += """ AND (json_extract(t.payload,'$.kind')!='agent' OR (
                     EXISTS (SELECT 1 FROM nexus_agents na WHERE na.id=t.agent_id
                       AND (na.project_id IS NULL OR na.project_id=t.project_id)
                       AND json_extract(na.body,'$.enabled')=1
-                      AND json_extract(na.body,'$.provider') IN ('openai','ollama'))
+                      AND json_extract(na.body,'$.provider')='ollama')
                     AND (SELECT COUNT(*) FROM queue_attempts ma JOIN queue_tasks mt ON mt.id=ma.task_id
                       WHERE mt.project_id=t.project_id AND json_extract(mt.payload,'$.kind')='agent'
                       AND ma.started_at >= CAST(strftime('%s','now','start of day') AS INTEGER)) < ?))"""
@@ -383,6 +386,87 @@ class Queue:
                          attempts=attempt, lease_until=now + ttl, token_hash=hashlib.sha256(token.encode()).digest(),
                          error=None, result=None)
             return dict(self._public(db, self._row(db, task_id)), token=token)
+
+    def claim_online(self, binding, providers, concurrency, project_daily):
+        """Internal owner broker only, atomically fence agent, project and account."""
+        if not providers or any(p not in {"chatgpt_plan","codex"} for p in providers):
+            return None
+        with self._transaction() as (db, instant):
+            pol=db.execute("SELECT generation,armed,blocked FROM nexus_plan_policy").fetchone()
+            if not pol or pol["generation"]!=binding["generation"] or not pol["armed"] or pol["blocked"]:return None
+            total=db.execute("SELECT count(*) FROM queue_tasks WHERE state='running' AND worker_id='online:broker'").fetchone()[0]
+            if total>=concurrency or db.execute("SELECT count(*) FROM queue_tasks WHERE state='running'").fetchone()[0]>=8:
+                return None
+            start=instant-instant%86400
+            row=db.execute("""SELECT q.id,q.attempts,q.agent_id FROM queue_tasks q
+              JOIN nexus_agents a ON q.agent_id=a.id JOIN nexus_projects p ON q.project_id=p.id
+              WHERE q.state='queued' AND q.available_at<=? AND q.attempts<q.max_attempts
+               AND json_extract(q.payload,'$.kind')='agent'
+               AND json_extract(q.payload,'$.nexus_connection.account_id')=?
+               AND json_extract(q.payload,'$.nexus_connection.generation')=?
+               AND json_extract(a.body,'$.enabled')=1
+               AND json_extract(a.body,'$.provider') IN (SELECT value FROM json_each(?))
+               AND (a.project_id IS NULL OR a.project_id=q.project_id)
+               AND json_extract(p.body,'$.status')='active'
+               AND NOT EXISTS (SELECT 1 FROM queue_tasks other WHERE state='running' AND other.agent_id=q.agent_id)
+               AND (SELECT count(*) FROM queue_tasks running WHERE running.state='running'
+                  AND running.project_id=q.project_id AND running.worker_id='online:broker')<2
+               AND (SELECT count(*) FROM nexus_plan_requests x WHERE x.project_id=q.project_id
+                    AND x.requested_at>=?)<?
+               AND NOT EXISTS (SELECT 1 FROM queue_dependencies d JOIN queue_tasks prerequisite
+                   ON prerequisite.id=d.prerequisite_id WHERE d.task_id=q.id AND prerequisite.state!='done')
+              ORDER BY q.priority DESC,q.created_at,q.rowid LIMIT 1""",
+              (instant,binding["account_id"],binding["generation"],json.dumps(providers),start,project_daily)).fetchone()
+            if row is None:return None
+            ident=row["id"]; attempt=row["attempts"]+1; token=secrets.token_urlsafe(32)
+            db.execute("INSERT INTO queue_attempts(task_id,attempt,worker_id,agent_id,started_at) VALUES(?,?,?,?,?)",
+                       (ident,attempt,"online:broker",row["agent_id"],instant))
+            self._change(db,ident,instant,"claimed",state="running",worker_id="online:broker",attempts=attempt,
+                         lease_until=instant+60,token_hash=hashlib.sha256(token.encode()).digest(),error=None,result=None)
+            return dict(self._public(db,self._row(db,ident)),token=token)
+
+    def complete_online(self, task_id, token, binding, result):
+        result=_json(result)
+        with self._transaction() as (db, instant):
+            row=self._lease(db,task_id,token)
+            policy=db.execute("SELECT generation,armed,blocked FROM nexus_plan_policy").fetchone()
+            if (row["worker_id"]!="online:broker" or json.loads(row["payload"]).get("nexus_connection")!=binding or
+                not policy or policy["generation"]!=binding["generation"] or
+                (not policy["armed"] and policy["blocked"] not in {
+                    "http_429","rate_limit_exceeded","insufficient_quota","subscription_sharing_usage_limit_exceeded",
+                    "codex_rate_limit","codex_quota"}) or
+                not db.execute("SELECT 1 FROM nexus_projects WHERE id=? AND json_extract(body,'$.status')='active'",
+                               (row["project_id"],)).fetchone()):
+                raise QueueError("online_fenced","Online result declined after pause or connection change",409)
+            _check_secret(token,result)
+            self._change(db,task_id,instant,"completed",state="review" if row["requires_review"] or not policy["armed"] else "done",
+                         result=result,lease_until=None,token_hash=None)
+            return self._public(db,self._row(db,task_id))
+
+    def defer_online(self, task_id, token, reason):
+        """A known no-inference admission failure; only the owner can resume."""
+        with self._transaction() as (db, instant):
+            row=self._lease(db,task_id,token)
+            if row["worker_id"]!="online:broker" or row["attempts"]>=5:
+                raise QueueError("attempt_limit","Online restart not available",409)
+            self._change(db,task_id,instant,"paused",state="paused",error=reason,
+                         max_attempts=max(row["max_attempts"],row["attempts"]+1),token_hash=None,lease_until=None)
+
+    def rebind_online(self, task_id, binding):
+        """Explicit owner reconnection only, never after a possibly-inferred request."""
+        with self._transaction() as (db, instant):
+            row=self._row(db,task_id)
+            payload=json.loads(row["payload"])
+            policy=db.execute("SELECT generation,armed,blocked FROM nexus_plan_policy").fetchone()
+            if not policy or policy["generation"]!=binding["generation"] or not policy["armed"] or policy["blocked"]:
+                raise QueueError("connection_changed","Active connection changed",409)
+            if (row["state"] not in {"paused","queued","approval"} or "nexus_connection" not in payload or
+                row["attempts"] and row["state"]!="paused" or
+                row["attempts"] and payload["nexus_connection"]["account_id"]!=binding["account_id"]):
+                raise QueueError("not_rebindable","Cannot rebind an active, completed or uncertain attempt",409)
+            payload["nexus_connection"]=binding
+            self._change(db,task_id,instant,"rebound",payload=_json(payload))
+            return self._public(db,self._row(db,task_id))
 
     def _lease(self, db, task_id, token):
         row = self._row(db, task_id)
@@ -450,7 +534,7 @@ class Queue:
                          reviewer_id=reviewer_id, review_note=note, error=None if approved else "Review rejected")
             return self._public(db, self._row(db, task_id))
 
-    def action(self, task_id, action):
+    def action(self, task_id, action, *, expected_connection=None):
         action = _text(action, "action")
         transitions = {
             "approve": ({"approval"}, "queued", "approved"),
@@ -466,7 +550,15 @@ class Queue:
             row = self._row(db, task_id)
             if row["state"] not in allowed:
                 raise QueueError("invalid_state", "Action not allowed in this state", 409)
+            if action in {"approve","resume","retry"}:
+                binding=json.loads(row["payload"]).get("nexus_connection")
+                if binding is not None and expected_connection is not None:
+                    policy=db.execute("SELECT generation,armed,blocked FROM nexus_plan_policy").fetchone()
+                    if (binding!=expected_connection or not policy or
+                        policy["generation"]!=binding["generation"] or not policy["armed"] or policy["blocked"]):
+                        raise QueueError("connection_changed","Task or connection changed; verify the account again",409)
             if action in {"pause", "retry"} and row["attempts"] >= row["max_attempts"]:
                 raise QueueError("attempt_limit", "No attempts remain for a restart", 409)
             self._change(db, row["id"], now, event, state=state, token_hash=None, lease_until=None)
+            if action == "cancel" and getattr(self, "cancel_children", None):self.cancel_children(db,row["id"],now)
             return self._public(db, self._row(db, row["id"]))

@@ -271,7 +271,7 @@ class Workflows:
         _require(isinstance(agent, dict) and agent.get("id") == agent_id
                  and agent.get("project_id") in (None, project_id)
                  and agent.get("enabled", True) is True
-                 and agent.get("provider") in ("builtin", "ollama", "openai"),
+                 and agent.get("provider") in ("builtin", "ollama", "openai", "chatgpt_plan", "codex"),
                  "Agent unavailable or not authorized for this project")
         return agent
 
@@ -489,13 +489,15 @@ class Workflows:
                     agent_id = None
                 else:
                     payload.update(kind="agent", prompt=data.get("prompt", default))
+                    if agent.get("nexus_connection"):
+                        payload["nexus_connection"]=agent["nexus_connection"]
                     if kind == "retry":
                         payload["retry_on_rate_limit"] = True
             task = self.queue.submit(
                 run["project_id"], f"{run['name']} / {title}", payload, agent_id=agent_id,
                 depends_on=deps, priority=data.get("priority", 50),
-                max_attempts=data.get("max_attempts", 3 if kind == "retry" else 1),
-                requires_review=kind == "review", requires_approval=kind == "approval",
+                max_attempts=1 if payload.get("nexus_connection") else data.get("max_attempts", 3 if kind == "retry" else 1),
+                requires_review=kind == "review", requires_approval=kind == "approval" or bool(payload.get("nexus_connection")),
                 idempotency_key=f"wf:{run['id']}:{key}:{iteration}",
             )
             step["task_id"] = task["id"]
