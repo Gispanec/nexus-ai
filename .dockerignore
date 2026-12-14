@@ -1,0 +1,23 @@
+# Allow only inputs needed by Dockerfile. Do not send the checkout or local data.
+**
+!backend/requirements.txt
+!backend/nexus/**/*.py
+!backend/nexus/**/*.sql
+!frontend/package.json
+!frontend/package-lock.json
+!frontend/index.html
+!frontend/tsconfig*.json
+!frontend/vite.config.ts
+!frontend/src/**/*.ts
+!frontend/src/**/*.tsx
+!frontend/src/**/*.css
+!frontend/src/**/*.svg
+!frontend/tests/**/*.ts
+!frontend/public/**/*.svg
+!frontend/public/**/*.png
+!frontend/public/**/*.ico
+**/.env*
+**/node_modules
+**/*.sqlite*
+**/*.pem
+**/*.key

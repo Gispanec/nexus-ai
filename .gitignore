@@ -1,0 +1,45 @@
+# Local configuration and private data
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.sqlite*
+*.db
+*.db-*
+*.log
+*.bak
+data/
+backups/
+snapshots/
+state/
+secrets/
+compose.override.y*ml
+compose.local.y*ml
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.coverage*
+htmlcov/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.pip-cache/
+
+# Frontend and developer tools
+node_modules/
+dist/
+coverage/
+.npm-cache/
+*.tsbuildinfo
+.vite/
+*.swp
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

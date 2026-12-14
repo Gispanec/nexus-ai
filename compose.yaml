@@ -1,0 +1,72 @@
+# One local image, two processes. Only the API can access the data volume.
+x-runtime: &runtime
+  image: nexus-ai:local
+  pull_policy: never
+  restart: unless-stopped
+  init: true
+  read_only: true
+  tmpfs:
+    - /tmp:rw,noexec,nosuid,size=64m
+  cap_drop: [ALL]
+  security_opt:
+    - no-new-privileges:true
+
+services:
+  api:
+    <<: *runtime
+    build: .
+    environment:
+      NEXUS_DB: /data/nexus.sqlite
+      NEXUS_BACKUP_DIR: /data/backups
+      NEXUS_OWNER_TOKEN: "${NEXUS_OWNER_TOKEN:?Set a random owner token in .env}"
+      NEXUS_WORKER_TOKEN: "${NEXUS_WORKER_TOKEN:?Set a different worker token in .env}"
+    volumes:
+      - nexus-data:/data
+    ports:
+      - "${NEXUS_BIND:-127.0.0.1}:${NEXUS_PORT:-8080}:8080"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import json, sys, urllib.request as u; sys.exit(json.load(u.urlopen('http://127.0.0.1:8080/api/health', timeout=3)).get('status') != 'ok')"
+      start_period: 10s
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  worker:
+    <<: *runtime
+    command: ["python", "-m", "nexus.worker"]
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      NEXUS_API_URL: http://api:8080
+      NEXUS_WORKER_TOKEN: "${NEXUS_WORKER_TOKEN:?Set a different worker token in .env}"
+      NEXUS_CONCURRENCY: "${NEXUS_CONCURRENCY:-2}"
+      NEXUS_LEASE_TTL: "${NEXUS_LEASE_TTL:-60}"
+      NEXUS_POLL_SECONDS: "${NEXUS_POLL_SECONDS:-2}"
+    stop_grace_period: 45s
+
+  # Disabled unless explicitly selected. This does not install Ollama or pull a model.
+  model-worker:
+    extends:
+      service: worker
+    profiles: ["ollama"]
+    restart: "no"
+    extra_hosts:
+      - host.docker.internal:host-gateway
+    environment:
+      NEXUS_MODEL_PROVIDER: ollama
+      NEXUS_AGENT_ID: "${NEXUS_AGENT_ID:-}"
+      NEXUS_MODEL: "${NEXUS_MODEL:-}"
+      NEXUS_OLLAMA_URL: "${NEXUS_OLLAMA_URL:-http://host.docker.internal:11434}"
+      NEXUS_CONCURRENCY: "1"
+      NEXUS_MAX_INPUT_BYTES: "${NEXUS_MAX_INPUT_BYTES:-16384}"
+      NEXUS_MAX_OUTPUT_TOKENS: "${NEXUS_MAX_OUTPUT_TOKENS:-512}"
+      NEXUS_MODEL_TIMEOUT: "${NEXUS_MODEL_TIMEOUT:-90}"
+    stop_grace_period: 120s
+
+volumes:
+  nexus-data:
