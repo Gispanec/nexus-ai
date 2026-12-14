@@ -22,6 +22,7 @@ import {
   type Stats,
 } from './domain'
 import { Empty, Failure, Json, Loading, PageHead, Tag, useApp, useSource } from './ui'
+import { ManageUsage } from './Connections'
 import { ProjectEditor } from './Catalog'
 
 function EventList({ events, details = false }: { events: LogEvent[]; details?: boolean }) {
@@ -185,7 +186,11 @@ export function Dashboard() {
       {d && (
         <div className="stack">
           <div className="metrics">
-            <Metric value={d.projects} name={t('Активные проекты', 'Active projects')} icon={FolderOpen} />
+            <Metric
+              value={d.projects}
+              name={t('Активные проекты', 'Active projects')}
+              icon={FolderOpen}
+            />
             <Metric
               value={d.agents}
               name={t('Активные агенты', 'Enabled agents')}
@@ -377,7 +382,9 @@ export function Usage() {
           'Только учтённые значения. Отсутствие данных не означает нулевые затраты.',
           'Recorded usage only. Missing data does not mean zero cost.',
         )}
-      />
+      >
+        <ManageUsage />
+      </PageHead>
       <div className="stack">
         <Failure error={stats.error} />
         {r && (
@@ -413,7 +420,8 @@ export function Usage() {
             <div className="line wrap" key={w.id}>
               <code>{w.id}</code>
               <small>
-                {w.agent_id || 'builtin'} · {dateTime(new Date(w.last_seen * 1000).toISOString(), t, true)}
+                {w.agent_id || 'builtin'} ·{' '}
+                {dateTime(new Date(w.last_seen * 1000).toISOString(), t, true)}
               </small>
             </div>
           ))}

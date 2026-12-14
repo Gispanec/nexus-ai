@@ -1,5 +1,7 @@
 import { useState } from 'react'
 import { CircleAlert, GitBranch, Plus, RotateCw, UserRound } from 'lucide-react'
+import { canRunPlan, connectionPath, isModel, usesPlan, type Connection } from './connection'
+import { UsageNotice } from './Connections'
 import { actions, dateTime, lanes, short, statusLabel, type Task } from './domain'
 import {
   AgentOptions,
@@ -17,15 +19,26 @@ import {
   useApp,
   useProjectAgents,
   useProjectSource,
+  useSource,
 } from './ui'
+
+function TaskTag({ task }: { task: Task }) {
+  const { t } = useApp()
+  return task.payload.kind === 'external' && task.state === 'running' ? (
+    <span className="tag s-waiting">{t('Пакет выдан', 'Packet issued')}</span>
+  ) : (
+    <Tag state={task.state} />
+  )
+}
 
 function NewTask({ tasks, close }: { tasks: Task[]; close: () => void }) {
   const { t, project, api } = useApp()
-  const agents = useProjectAgents().filter((a) => ['openai', 'ollama'].includes(a.provider))
+  const agents = useProjectAgents().filter((a) => isModel(a.provider))
   const [agent, setAgent] = useState('')
   const [op, setOp] = useState('stats')
   const [key] = useState(() => crypto.randomUUID())
-  const external = agents.find((a) => a.id === agent)?.provider === 'openai'
+  const provider = agents.find((a) => a.id === agent)?.provider
+  const external = usesPlan(provider)
   return (
     <Editor
       title={t('Новая задача', 'New task')}
@@ -49,7 +62,7 @@ function NewTask({ tasks, close }: { tasks: Task[]; close: () => void }) {
           agent_id: agent || null,
           depends_on: f.getAll('deps'),
           requires_review: f.has('review'),
-          requires_approval: f.has('approval'),
+          requires_approval: external || f.has('approval'),
           idempotency_key: key,
         })
       }}
@@ -71,6 +84,7 @@ function NewTask({ tasks, close }: { tasks: Task[]; close: () => void }) {
           />
         </select>
       </Field>
+      <UsageNotice provider={provider} />
       {!agent && (
         <Field label={t('Операция', 'Operation')}>
           <select value={op} onChange={(e) => setOp(e.target.value)}>
@@ -104,12 +118,17 @@ function NewTask({ tasks, close }: { tasks: Task[]; close: () => void }) {
           required
         />
       </Field>
-      <Check
-        key={agent}
-        name="approval"
-        label={t('Согласовать до запуска', 'Approve before execution')}
-        checked={external}
-      />
+      {external ? (
+        <small>
+          {t('Согласование до запуска обязательно.', 'Owner approval is required before execution.')}
+        </small>
+      ) : (
+        <Check
+          key={agent}
+          name="approval"
+          label={t('Согласовать до запуска', 'Approve before execution')}
+        />
+      )}
       <Check name="review" label={t('Проверить результат', 'Review result')} />
       {!!tasks.length && (
         <details className="full">
@@ -124,26 +143,38 @@ function NewTask({ tasks, close }: { tasks: Task[]; close: () => void }) {
                   disabled={['cancelled', 'failed'].includes(task.state)}
                 />
                 {task.title}
-                <Tag state={task.state} />
+                <TaskTag task={task} />
               </label>
             ))}
           </div>
         </details>
       )}
-      {external && (
-        <div className="full warn">
-          {t(
-            'При выполнении данные уйдут в OpenAI. Возможны расходы на API.',
-            'Execution sends data to OpenAI and may incur API charges.',
-          )}
-        </div>
-      )}
     </Editor>
   )
 }
 
+function TaskOutput({ value, live = false }: { value: unknown; live?: boolean }) {
+  const { t } = useApp()
+  if (typeof value !== 'object' || value === null) return <Json value={value} />
+  const result = value as Record<string, unknown>
+  const text = result.text || (live ? result.delta : '')
+  if (typeof text !== 'string' || !text) return <Json value={value} />
+  return (
+    <div className="stack">
+      <pre>{text}</pre>
+      {result.usage_status === 'unavailable' && (
+        <small>{t('Расход токенов неизвестен.', 'Token usage unavailable.')}</small>
+      )}
+      <details>
+        <summary>{t('Данные ответа', 'Response data')}</summary>
+        <Json value={value} />
+      </details>
+    </div>
+  )
+}
+
 function TaskDetails({
-  task,
+  task: item,
   all,
   open,
   close,
@@ -154,7 +185,32 @@ function TaskDetails({
   close: () => void
 }) {
   const { t, api, refresh, agents } = useApp()
-  const agent = agents.find((a) => a.id === task.agent_id)
+  const agent = agents.find((a) => a.id === item.agent_id)
+  const live = useSource<Task>(
+    usesPlan(agent?.provider) && item.state === 'running' ? '/tasks/' + item.id : null,
+    1000,
+  )
+  const task = live.data || item
+  const manual = task.payload.kind === 'external'
+  const allowed = actions(task).filter((action) => !manual || action === 'cancel')
+  const bound = task.payload.nexus_connection as
+    { account_id?: string; generation?: string } | undefined
+  const status = useSource<Connection>(
+    bound && ['approval', 'queued', 'paused'].includes(task.state) ? connectionPath : null,
+    12000,
+  )
+  const active = status.data?.accounts?.find((a) => a.id === status.data?.active_id)
+  const rebind = !!bound && !!status.data && !!active && bound.generation !== status.data.generation
+  const receipts = useSource<{ calls: unknown[] }>(
+    agent?.provider === 'chatgpt_plan' && task.attempts ? '/tasks/' + item.id + '/tools' : null,
+    task.state === 'running' ? 2500 : 0,
+  )
+  const children = all.filter((child) => child.parent_id === task.id)
+  const streaming =
+    typeof task.partial === 'object' &&
+    task.partial !== null &&
+    'kind' in task.partial &&
+    task.partial.kind === 'nexus_live'
   const [busy, setBusy] = useState(false),
     [err, setErr] = useState(''),
     [note, setNote] = useState('')
@@ -165,6 +221,17 @@ function TaskDetails({
       !window.confirm(t('Отменить задачу? Возобновить её будет нельзя.', 'Cancel task permanently?'))
     )
       return
+    if (
+      action === 'rebind' &&
+      (!active ||
+        !window.confirm(
+          t(
+            'Привязать задание к выбранному аккаунту? Задача в очереди может сразу запуститься. Аккаунт: ',
+            'Bind to this ChatGPT account? A queued task may start immediately. Account: ',
+          ) + active.label,
+        ))
+    )
+      return
     setBusy(true)
     setErr('')
     try {
@@ -172,7 +239,13 @@ function TaskDetails({
       await api(
         '/tasks/' + task.id + (review ? '/review' : '/actions'),
         'POST',
-        review ? { approved: action === 'accept', note } : { action },
+        review
+          ? { approved: action === 'accept', note }
+          : action === 'rebind'
+            ? { action, connection: { account_id: active!.id, generation: status.data?.generation } }
+            : bound && ['approve', 'retry', 'resume'].includes(action)
+              ? { action, connection: bound }
+              : { action },
       )
       refresh()
       close()
@@ -191,24 +264,90 @@ function TaskDetails({
     >
       <div className="modal-body stack">
         <div className="row wrap">
-          <Tag state={task.state} />
+          <TaskTag task={task} />
           <small>{dateTime(task.updated_at, t, true)}</small>
           <span className="grow" />
           <code>{short(task.id)}</code>
         </div>
         <div className="line">
-          <span>{agent?.name || task.agent_id || t('Локально', 'Local')}</span>
+          <span>
+            {manual
+              ? String(task.payload.executor)
+              : agent?.name || task.agent_id || t('Локально', 'Local')}
+          </span>
           <span>
             {t('Попытки', 'Attempts')}: {task.attempts}/{task.max_attempts}
           </span>
         </div>
         {task.worker_id && <code>{task.worker_id}</code>}
-        {agent?.provider === 'openai' && (
+        {manual && (
+          <p>
+            {t(
+              'Ручная передача через локальный API. Выдача пакета не подтверждает запуск исполнителя. Порядок импорта: docs/EXCHANGE.md.',
+              'Manual handoff via the local API. Issuing the packet does not confirm execution. See docs/EXCHANGE.md for import steps.',
+            )}
+          </p>
+        )}
+        <UsageNotice provider={agent?.provider} />
+        <Failure error={live.error || status.error || receipts.error} />
+        {bound && !rebind && active && (
+          <small>
+            {t('Аккаунт для запуска: ', 'Execution account: ')}
+            {active.label}
+          </small>
+        )}
+        {bound && status.data && !canRunPlan(status.data) && (
           <div className="warn">
             {t(
-              'При выполнении данные уйдут в OpenAI. Возможны расходы на API.',
-              'Execution sends data to OpenAI and may incur API charges.',
+              'Чтобы разрешить запуск, откройте «Подключения» и проверьте доступ к тарифу.',
+              'Check plan access in Connections before approving.',
             )}
+          </div>
+        )}
+        {rebind && (
+          <div className="stack">
+            <div className="warn">
+              {t(
+                'Подключение изменилось. Проверьте входные данные перед привязкой задачи.',
+                'Connection changed. Review the input before binding this task again.',
+              )}
+            </div>
+            <button
+              disabled={
+                busy ||
+                !!status.error ||
+                !canRunPlan(status.data) ||
+                (!!task.attempts && bound.account_id !== active.id)
+              }
+              onClick={() => act('rebind')}
+            >
+              {t('Привязать к аккаунту', 'Bind to account')} · {active.label}
+            </button>
+          </div>
+        )}
+        {!!receipts.data?.calls.length && (
+          <details>
+            <summary>
+              {t('Вызовы инструментов', 'Tool calls')} · {receipts.data.calls.length}
+            </summary>
+            <Json value={receipts.data.calls} />
+          </details>
+        )}
+        {task.parent_id && (
+          <button onClick={() => open(task.parent_id!)}>
+            {t('Родительская задача', 'Parent task')} ·{' '}
+            {all.find((a) => a.id === task.parent_id)?.title || short(task.parent_id)}
+          </button>
+        )}
+        {children.length > 0 && (
+          <div className="stack">
+            <h3>{t('Подзадачи', 'Subtasks')}</h3>
+            {children.map((child) => (
+              <button key={child.id} onClick={() => open(child.id)}>
+                {child.title}
+                <Tag state={child.state} />
+              </button>
+            ))}
           </div>
         )}
         {task.error != null && (
@@ -220,13 +359,21 @@ function TaskDetails({
         {task.result != null && (
           <div>
             <h3>{t('Результат', 'Result')}</h3>
-            <Json value={task.result} />
+            {isModel(agent?.provider || '') ? (
+              <TaskOutput value={task.result} />
+            ) : (
+              <Json value={task.result} />
+            )}
           </div>
         )}
-        {task.partial != null && (
+        {task.partial != null && (!streaming || task.result == null) && (
           <div>
-            <h3>{t('Промежуточные данные', 'Checkpoint')}</h3>
-            <Json value={task.partial} />
+            <h3>
+              {streaming
+                ? t('Часть ответа · не итог', 'Partial response · not final')
+                : t('Промежуточные данные', 'Checkpoint')}
+            </h3>
+            <TaskOutput value={task.partial} live />
           </div>
         )}
         {task.review_note && <p>{task.review_note}</p>}
@@ -268,12 +415,17 @@ function TaskDetails({
         )}
         <Failure error={err} />
       </div>
-      {actions(task).length > 0 && (
+      {allowed.length > 0 && (
         <div className="modal-foot">
-          {actions(task).map((a) => (
+          {allowed.map((a) => (
             <button
               key={a}
-              disabled={busy}
+              disabled={
+                busy ||
+                (!!bound &&
+                  ['approve', 'resume', 'retry'].includes(a) &&
+                  (rebind || !!status.error || !canRunPlan(status.data)))
+              }
               className={a === 'cancel' ? 'danger' : 'primary'}
               onClick={() => act(a)}
             >
@@ -337,7 +489,7 @@ export function Tasks() {
                   {tasks.map((task) => (
                     <button className="task" key={task.id} onClick={() => set(task.id)}>
                       <div className="row">
-                        <Tag state={task.state} />
+                        <TaskTag task={task} />
                         <div className="grow" />
                         <code>P{task.priority}</code>
                       </div>
@@ -345,9 +497,11 @@ export function Tasks() {
                       <div className="row">
                         <small>
                           <UserRound />
-                          {agents.find((a) => a.id === task.agent_id)?.name ||
-                            short(task.agent_id) ||
-                            t('Локально', 'Local')}
+                          {task.payload.kind === 'external'
+                            ? String(task.payload.executor)
+                            : agents.find((a) => a.id === task.agent_id)?.name ||
+                              short(task.agent_id) ||
+                              t('Локально', 'Local')}
                         </small>
                         <div className="grow" />
                         {!!task.blocked_by?.length && (

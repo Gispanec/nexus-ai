@@ -8,6 +8,7 @@ import {
   type FormEvent,
 } from 'react'
 import { CircleAlert, Inbox, LoaderCircle, X } from 'lucide-react'
+import { connectionPath, providerName } from './connection'
 import { asText, statusLabel, type Agent, type Project, type Translate } from './domain'
 
 export async function request<T>(
@@ -22,7 +23,8 @@ export async function request<T>(
     signal,
     cache: 'no-store',
     redirect: 'error',
-    credentials: 'omit',
+    // Only the loopback OAuth start sets an HTTP-only cookie scoped to /auth/callback.
+    credentials: path === connectionPath + '/start' ? 'same-origin' : 'omit',
     headers: {
       Authorization: 'Bearer ' + token,
       ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
@@ -54,6 +56,7 @@ export type Page =
   | 'messages'
   | 'knowledge'
   | 'workflows'
+  | 'connections'
   | 'events'
   | 'resources'
 type Context = {
@@ -71,7 +74,7 @@ type Context = {
 }
 export const Workspace = createContext<Context>(null!)
 export const useApp = () => useContext(Workspace)
-export function useSource<T>(path: string | null, poll = 0) {
+export function useSource<T>(path: string | null, poll = 0, revision = 0) {
   const { api, epoch } = useApp()
   const [load, set] = useState<{ path: string | null; data?: T; error?: string }>({ path: null })
   useEffect(() => {
@@ -100,7 +103,7 @@ export function useSource<T>(path: string | null, poll = 0) {
       controller.abort()
       window.clearTimeout(timer)
     }
-  }, [api, path, poll, epoch])
+  }, [api, path, poll, epoch, revision])
   return load.path === path ? load : { data: undefined, error: undefined }
 }
 export function useProjectSource<T>(path: string, poll = 0) {
@@ -130,7 +133,15 @@ export function PageHead({
     </div>
   )
 }
-export function Empty({ title, hint, children }: { title: string; hint?: string; children?: ReactNode }) {
+export function Empty({
+  title,
+  hint,
+  children,
+}: {
+  title: string
+  hint?: string
+  children?: ReactNode
+}) {
   return (
     <div className="empty">
       <Inbox size={30} />
@@ -206,6 +217,7 @@ export function Editor({
   close,
   submit,
   label,
+  blocked = false,
   wide = true,
 }: {
   title: string
@@ -213,6 +225,7 @@ export function Editor({
   close: () => void
   submit: (data: FormData) => Promise<void>
   label?: string
+  blocked?: boolean
   wide?: boolean
 }) {
   const { refresh, t } = useApp()
@@ -220,7 +233,7 @@ export function Editor({
   const [error, setError] = useState('')
   async function save(e: FormEvent<HTMLFormElement>) {
     e.preventDefault()
-    if (busy) return
+    if (busy || blocked) return
     setBusy(true)
     setError('')
     try {
@@ -247,7 +260,7 @@ export function Editor({
           <button type="button" disabled={busy} onClick={close}>
             {t('Отмена', 'Cancel')}
           </button>
-          <button className="primary" disabled={busy}>
+          <button className="primary" disabled={busy || blocked}>
             {busy && <LoaderCircle className="spin" />}
             {label || t('Сохранить', 'Save')}
           </button>
@@ -293,12 +306,13 @@ export function Check({
 }
 export const get = (form: FormData, name: string) => String(form.get(name) ?? '').trim()
 export function AgentOptions({ agents, placeholder }: { agents: Agent[]; placeholder?: string }) {
+  const { t } = useApp()
   return (
     <>
       {placeholder && <option value="">{placeholder}</option>}
       {agents.map((a) => (
         <option key={a.id} disabled={!a.enabled} value={a.id}>
-          {a.name} · {a.provider}
+          {a.name} · {providerName(a.provider, t)}
           {a.model && '/' + a.model}
         </option>
       ))}

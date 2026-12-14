@@ -1,6 +1,8 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react'
+import { Fragment, useEffect, useRef, useState, type FormEvent } from 'react'
 import { Download, ExternalLink, Pencil, Plus, Send, Upload } from 'lucide-react'
-import { dateTime, externalURL, short, splitTags, type Entry, type Message } from './domain'
+import { isModel, usesPlan } from './connection'
+import { UsageNotice } from './Connections'
+import { asText, dateTime, externalURL, short, splitTags, type Entry, type Message } from './domain'
 import {
   AgentOptions,
   Editor,
@@ -10,6 +12,7 @@ import {
   Loading,
   Modal,
   PageHead,
+  Tag,
   get,
   useApp,
   useProjectAgents,
@@ -239,7 +242,9 @@ export function Knowledge() {
           </div>
           {!visible?.length && (
             <Empty
-              title={q ? t('Ничего не найдено', 'Nothing found') : t('Записей пока нет', 'No entries yet')}
+              title={
+                q ? t('Ничего не найдено', 'Nothing found') : t('Записей пока нет', 'No entries yet')
+              }
             />
           )}
           {edit ? (
@@ -293,40 +298,94 @@ export function Knowledge() {
 }
 
 export function Messages() {
-  const { t, project, api, refresh, go } = useApp()
-  const { data, error } = useProjectSource<Message[]>('messages', 9000)
+  const { t, project, api, refresh, go, focus } = useApp()
+  const { data, error } = useProjectSource<Message[]>('messages', 3500)
+  const [selection, select] = useState<string>()
+  const [newDialog, show] = useState(false)
+  const dialog = selection || data?.find((message) => message.id === focus)?.dialog || 'general'
+  const dialogs = new Set([
+    'general',
+    dialog,
+    ...(data || []).map((message) => message.dialog || 'general'),
+  ])
+  const messages = data?.filter((message) => (message.dialog || 'general') === dialog)
+  const composer = useRef<HTMLFormElement>(null)
+  const [filename, attach] = useState('')
+  const upload = useRef<HTMLInputElement>(null)
   const agents = useProjectAgents()
   const [agent, setAgent] = useState(''),
     [create, setCreate] = useState(false),
     [busy, setBusy] = useState(false)
-  const [err, setError] = useState(''),
-    [task, setTask] = useState('')
+  const [err, setError] = useState('')
   const scroll = useRef<HTMLDivElement>(null)
   const modelAgent = agents.find((a) => a.id === agent)
-  const canRun = !!modelAgent && ['openai', 'ollama'].includes(modelAgent.provider) && modelAgent.enabled
+  const canRun = !!modelAgent && isModel(modelAgent.provider) && modelAgent.enabled
   useEffect(() => {
     if (scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight
-  }, [data?.[0]?.id])
+  }, [dialog, messages?.[0]?.id, messages?.[0]?.task?.state])
+  function switchDialog(name: string) {
+    if (dialog === name) return
+    const draft = composer.current && new FormData(composer.current)
+    const file = draft?.get('attachment')
+    if (
+      draft &&
+      (get(draft, 'text') || (file instanceof File && file.name)) &&
+      !window.confirm(t('Сменить диалог и удалить черновик?', 'Switch dialog and discard this draft?'))
+    )
+      return
+    composer.current?.reset()
+    attach('')
+    select(name)
+    setCreate(false)
+    setAgent('')
+    setError('')
+  }
   async function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault()
     const form = e.currentTarget
-    const text = get(new FormData(form), 'text')
+    const fields = new FormData(form)
+    const text = get(fields, 'text')
     if (!text || busy) return
     setError('')
     setBusy(true)
     try {
-      const response = await api<{ task?: { id: string }; task_error?: string }>(
+      const file = fields.get('attachment')
+      let attachment
+      if (file instanceof File && file.name) {
+        if (!/\.(txt|md|csv|json)$/i.test(file.name) || file.name.length > 128 || file.size > 12288)
+          throw new Error(
+            t('Выберите TXT, MD, CSV или JSON до 12 КиБ.', 'Choose TXT, MD, CSV or JSON up to 12 KiB.'),
+          )
+        let content
+        try {
+          content = new TextDecoder('utf-8', { fatal: true }).decode(await file.arrayBuffer())
+        } catch {
+          throw new Error(t('Нужен файл в UTF-8.', 'A UTF-8 file is required.'))
+        }
+        if (!content.trim() || content.includes('\0') || [...content].length > 12000)
+          throw new Error(
+            t('Нужен непустой текст до 12 000 знаков.', 'Enter nonempty text up to 12,000 characters.'),
+          )
+        attachment = { name: file.name, text: content }
+      }
+      const response = await api<{ task_error?: string }>(
         '/projects/' + project!.id + '/messages',
         'POST',
-        { text, agent_id: agent || null, create_task: create && canRun },
+        {
+          text,
+          dialog,
+          attachment,
+          agent_id: agent || null,
+          create_task: create && canRun,
+        },
       )
-      setTask(response.task?.id || '')
       if (response.task_error)
         setError(
           t('Сообщение сохранено, задача не создана: ', 'Message saved but task creation failed: ') +
             response.task_error,
         )
       form.reset()
+      attach('')
       refresh()
     } catch (e) {
       setError((e as Error).message)
@@ -336,39 +395,112 @@ export function Messages() {
   }
   return (
     <>
-      <PageHead title={t('Чат проекта', 'Project chat')} subtitle={project?.name} />
+      <PageHead title={t('Чат проекта', 'Project chat')} subtitle={project?.name}>
+        <select
+          aria-label={t('Диалог', 'Dialog')}
+          value={dialog}
+          disabled={busy}
+          onChange={(event) => switchDialog(event.target.value)}
+        >
+          {[...dialogs].map((name) => (
+            <option key={name} value={name}>
+              {name === 'general' ? t('Общий', 'General') : name}
+            </option>
+          ))}
+        </select>
+        <button disabled={busy} onClick={() => show(true)}>
+          <Plus />
+          {t('Новый диалог', 'New dialog')}
+        </button>
+      </PageHead>
+      {newDialog && (
+        <Editor
+          title={t('Новый диалог', 'New dialog')}
+          label={t('Открыть', 'Open')}
+          wide={false}
+          close={() => show(false)}
+          submit={async (form) => {
+            const name = get(form, 'dialog')
+            if (dialogs.has(name)) throw new Error(t('Этот диалог уже есть.', 'Dialog already exists.'))
+            switchDialog(name)
+          }}
+        >
+          <Field
+            label={t('Название диалога', 'Dialog name')}
+            hint={t(
+              'Латинские буквы, цифры, дефис или _. Диалог появится в списке после первого сообщения.',
+              'Letters A–Z, digits, hyphens or _. The dialog is saved with your first message.',
+            )}
+          >
+            <input name="dialog" required autoFocus maxLength={48} pattern="[a-zA-Z0-9_\-]{1,48}" />
+          </Field>
+        </Editor>
+      )}
       <section className="panel stack chat">
         <p>
           {t(
-            'Здесь сохраняются ваши сообщения. Чтобы получить ответ, выберите агента с моделью и создайте задачу. Результат появится на доске задач.',
-            'Your messages are saved here. For a response, select a model agent and create a task. Results appear on the task board.',
+            'Выберите агента и отметьте «Создать задачу», чтобы получить ответ. Вложение отправится с заданием. Без задачи сообщение останется заметкой.',
+            'Select a model agent and check Create task to get a reply. Attachments go with the request. Otherwise the message stays a note.',
           )}
         </p>
         <div className="messages" ref={scroll}>
           {!data && !error && <Loading />}
-          {data?.length === 0 && <Empty title={t('Начните с сообщения', 'Start with a message')} />}
-          {data
+          {messages?.length === 0 && <Empty title={t('Начните с сообщения', 'Start with a message')} />}
+          {messages
             ?.slice()
             .reverse()
-            .map((m) => (
-              <article key={m.id}>
-                <small>
-                  {t('Вы', 'You')}
-                  {m.agent_id &&
-                    ' → ' + (agents.find((a) => a.id === m.agent_id)?.name || short(m.agent_id))}{' '}
-                  · {dateTime(m.updated_at, t)}
-                </small>
-                <div className="prose">{m.text}</div>
-              </article>
-            ))}
+            .map((m) => {
+              const recipient = agents.find((a) => a.id === m.agent_id)?.name || short(m.agent_id)
+              const task = m.task
+              const result = task?.result || task?.partial
+              const reply =
+                result &&
+                typeof result === 'object' &&
+                'text' in result &&
+                typeof result.text === 'string'
+                  ? result.text
+                  : ''
+              return (
+                <Fragment key={m.id}>
+                  <article>
+                    <small>
+                      {t('Вы', 'You')}
+                      {recipient && ' → ' + recipient} · {dateTime(m.updated_at, t)}
+                    </small>
+                    <div className="prose">{m.text}</div>
+                    {m.attachment && (
+                      <details>
+                        <summary>{m.attachment.name}</summary>
+                        <pre>{m.attachment.text}</pre>
+                      </details>
+                    )}
+                  </article>
+                  {task && (
+                    <article className="reply">
+                      <div className="row wrap">
+                        <b>{recipient}</b>
+                        <Tag state={task.state} />
+                        <button className="text" onClick={() => go('tasks', project?.id, task.id)}>
+                          {task.state === 'approval'
+                            ? t('К согласованию', 'Review request')
+                            : t('Открыть задачу', 'Open task')}
+                          {' · '}
+                          {short(task.id)}
+                        </button>
+                      </div>
+                      {reply && !task.result && (
+                        <small>{t('Часть ответа · не итог', 'Partial response · not final')}</small>
+                      )}
+                      {reply && <div className="prose">{reply}</div>}
+                      {task.error != null && <Failure error={asText(task.error)} />}
+                    </article>
+                  )}
+                </Fragment>
+              )
+            })}
         </div>
         <Failure error={err || error} />
-        {task && (
-          <button className="text" onClick={() => go('tasks', project?.id, task)}>
-            {t('Открыть созданную задачу', 'Open created task')} · {short(task)}
-          </button>
-        )}
-        <form className="stack" onSubmit={submit}>
+        <form ref={composer} className="stack" onSubmit={submit}>
           <textarea
             name="text"
             aria-label={t('Сообщение', 'Message')}
@@ -378,13 +510,56 @@ export function Messages() {
             required
             maxLength={18000}
           />
-          {canRun && create && modelAgent?.provider === 'openai' && (
-            <div className="warn">
-              {t(
-                'Задача может отправить текст в OpenAI и вызвать расходы.',
-                'The task may send the text to OpenAI and incur charges.',
+          <details>
+            <summary>{t('Прикрепить текстовый файл', 'Attach text file')}</summary>
+            <Field
+              label={t(
+                'TXT, MD, CSV или JSON до 12 КиБ, UTF-8',
+                'TXT, MD, CSV or JSON up to 12 KiB, UTF-8',
               )}
+            >
+              <input
+                ref={upload}
+                type="file"
+                name="attachment"
+                accept=".txt,.md,.csv,.json"
+                disabled={busy}
+                onChange={(event) => attach(event.target.files?.[0]?.name || '')}
+              />
+            </Field>
+          </details>
+          {filename && (
+            <div className="row wrap">
+              <b>{filename}</b>
+              <button
+                type="button"
+                className="text"
+                disabled={busy}
+                onClick={() => {
+                  if (upload.current) upload.current.value = ''
+                  attach('')
+                }}
+              >
+                {t('Убрать файл', 'Remove file')}
+              </button>
             </div>
+          )}
+          {canRun && create && modelAgent.provider === 'chatgpt_plan' && (
+            <small>
+              {t(
+                'В ChatGPT также уйдёт часть предыдущей переписки с этим агентом в этом диалоге.',
+                'ChatGPT will also receive part of your previous exchanges with this agent in this dialog.',
+              )}
+            </small>
+          )}
+          {canRun && create && <UsageNotice provider={modelAgent.provider} />}
+          {canRun && create && usesPlan(modelAgent.provider) && (
+            <small>
+              {t(
+                'Подтвердите обращение к модели в созданной задаче.',
+                'Approve the model request in the created task.',
+              )}
+            </small>
           )}
           <div className="row wrap">
             <select

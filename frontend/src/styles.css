@@ -1226,3 +1226,29 @@ dialog form > .failure {
     scroll-behavior: auto !important;
   }
 }
+
+/* Sign in with ChatGPT is distinct from Nexus owner sign-in. */
+button.sign-in {
+  background: #000;
+  color: #fff;
+  border-color: #000;
+  border-radius: 999px;
+  min-height: 44px;
+  padding-inline: 20px;
+  font-weight: 650;
+}
+button.sign-in:hover:not(:disabled) {
+  background: #282828;
+}
+:root[data-theme='dark'] button.sign-in {
+  background: #fff;
+  color: #000;
+}
+:root[data-theme='dark'] button.sign-in:hover:not(:disabled) {
+  background: #eaeaea;
+}
+.chat article.reply {
+  align-self: flex-start;
+  background: var(--soft);
+  border-radius: 16px 16px 16px 4px;
+}

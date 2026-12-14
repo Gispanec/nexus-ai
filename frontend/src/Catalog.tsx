@@ -7,6 +7,7 @@ import {
   parseObject,
   short,
   type Agent,
+  type Dict,
   type Project,
   type Team,
 } from './domain'
@@ -23,7 +24,17 @@ import {
   useApp,
   useProjectAgents,
   useProjectSource,
+  useSource,
 } from './ui'
+import {
+  connectionPath,
+  modelRequest,
+  providerName,
+  selectable,
+  usesPlan,
+  type Connection,
+} from './connection'
+import { ModelFields, UsageNotice, useModels } from './Connections'
 
 export function ProjectEditor({ p, close }: { p?: Project; close: () => void }) {
   const { t, api, go } = useApp()
@@ -36,7 +47,8 @@ export function ProjectEditor({ p, close }: { p?: Project; close: () => void }) 
         const saved = await api<Project>(p ? '/projects/' + p.id : '/projects', p ? 'PATCH' : 'POST', {
           ...Object.fromEntries(f),
           budget: get(f, 'budget') ? Number(f.get('budget')) : null,
-          due_at: due === dateInput(p?.due_at) ? p?.due_at || '' : due ? new Date(due).toISOString() : '',
+          due_at:
+            due === dateInput(p?.due_at) ? p?.due_at || '' : due ? new Date(due).toISOString() : '',
         })
         if (!p) go('tasks', saved.id)
       }}
@@ -155,29 +167,155 @@ export function Projects() {
           }
         />
       )}
-      {edit && <ProjectEditor p={projects.find((p) => p.id === edit)} close={() => setEdit(undefined)} />}
+      {edit && (
+        <ProjectEditor p={projects.find((p) => p.id === edit)} close={() => setEdit(undefined)} />
+      )}
     </>
   )
 }
 
-function AgentEditor({ agent: a, clone, close }: { agent?: Agent; clone: boolean; close: () => void }) {
+function ToolAccess({ config }: { config: Dict }) {
+  const { t } = useApp()
+  const { data, error } = useSource<{ tools: { name: string; description: string }[] }>('/tools')
+  const [delegate, enable] = useState(config.can_delegate === true)
+  const labels: Record<string, string> = {
+    project_status: 'Состояние проекта',
+    task_status: 'Состояние задачи',
+    checkpoint: 'Сохранение промежуточного результата',
+    delegate: 'Постановка подзадач',
+  }
+  return (
+    <details className="full">
+      <summary>{t('Доступ к инструментам Nexus', 'Nexus tool permissions')}</summary>
+      <Failure error={error} />
+      {!data && !error && <Loading />}
+      {data && (
+        <>
+          <input type="hidden" name="tool_config" value="1" />
+          {data.tools.map((tool) => (
+            <label className="check" key={tool.name}>
+              <input
+                type="checkbox"
+                name="tools"
+                value={tool.name}
+                defaultChecked={Array.isArray(config.tools) && config.tools.includes(tool.name)}
+                onChange={(event) => {
+                  if (tool.name === 'delegate') enable(event.target.checked)
+                }}
+              />
+              {t(labels[tool.name] || tool.description, tool.description)} · {tool.name}
+            </label>
+          ))}
+          {delegate && (
+            <div className="grid2">
+              <small className="full">
+                {t(
+                  'Делегировать можно только прямым подчинённым в команде с тем же провайдером. Каждая подзадача требует согласования и проверки.',
+                  'Only direct reports on the same provider are eligible. Each subtask requires owner approval and review.',
+                )}
+              </small>
+              <Field label={t('Глубина делегирования', 'Delegation depth')} full={false}>
+                <input
+                  type="number"
+                  name="max_delegation_depth"
+                  min={1}
+                  max={3}
+                  required
+                  defaultValue={Number(config.max_delegation_depth) || 1}
+                />
+              </Field>
+              <Field label={t('Максимум подзадач', 'Maximum subtasks')} full={false}>
+                <input
+                  type="number"
+                  name="max_children"
+                  min={1}
+                  max={8}
+                  required
+                  defaultValue={Number(config.max_children) || 1}
+                />
+              </Field>
+            </div>
+          )}
+        </>
+      )}
+    </details>
+  )
+}
+
+function AgentEditor({
+  agent: a,
+  clone,
+  close,
+  plan,
+}: {
+  agent?: Agent
+  clone: boolean
+  close: () => void
+  plan: boolean
+}) {
   const { t, api, projects, project } = useApp()
   const patch = a && !clone
-  const [provider, set] = useState(a?.provider || 'none')
+  const [provider, set] = useState(a?.provider || (plan ? 'chatgpt_plan' : 'none'))
   const model = ['openai', 'ollama'].includes(provider)
+  const status = useSource<Connection>(connectionPath)
+  const connected = status.error ? undefined : status.data
+  const byPlan = usesPlan(provider)
+  const catalog = useModels(byPlan && selectable(provider, connected))
+  const available =
+    catalog.models.length > 0 && (!patch || catalog.models.some((m) => m.id === a.model))
+  const config = a?.provider === provider ? a.config : {}
+  const tools = provider === 'chatgpt_plan'
+  const advanced = Object.fromEntries(
+    Object.entries(config).filter(
+      ([key]) =>
+        !tools || !['tools', 'can_delegate', 'max_delegation_depth', 'max_children'].includes(key),
+    ),
+  )
   return (
     <Editor
+      blocked={!patch && (provider === 'openai' || (byPlan && !available))}
       title={patch ? t('Настройки агента', 'Agent settings') : t('Новый агент', 'New agent')}
       close={close}
       submit={async (f) => {
-        const config = parseObject(get(f, 'config'), t)
+        const options = byPlan ? { ...advanced } : parseObject(get(f, 'config'), t)
+        if (tools && f.has('tool_config')) {
+          const requested = f.getAll('tools').map(String)
+          options.tools = requested
+          options.can_delegate = requested.includes('delegate')
+          if (options.can_delegate) {
+            options.max_delegation_depth = Number(f.get('max_delegation_depth'))
+            options.max_children = Number(f.get('max_children'))
+          }
+        } else if (tools && Array.isArray(config.tools)) {
+          for (const key of ['tools', 'can_delegate', 'max_delegation_depth', 'max_children'])
+            if (key in config) options[key] = config[key]
+        }
+        const id = patch ? a.model : get(f, 'model')
+        const effort = get(f, 'reasoning')
+        if (byPlan && (available || !patch)) modelRequest(catalog.models, id, effort, t)
+        if (byPlan && !available && f.has('enabled'))
+          throw new Error(
+            t(
+              'Модель недоступна. Проверьте подключение или отключите профиль.',
+              'Model unavailable. Check the connection or disable this profile.',
+            ),
+          )
         await api(patch ? '/agents/' + a.id : '/agents', patch ? 'PATCH' : 'POST', {
-          ...Object.fromEntries(f),
-          config,
+          name: get(f, 'name'),
+          role: get(f, 'role'),
+          description: get(f, 'description'),
+          instructions: get(f, 'instructions'),
+          provider,
+          config: options,
           enabled: f.has('enabled'),
           project_id: patch ? a.project_id : get(f, 'project_id') || null,
-          model: patch ? a.model : model || provider === 'builtin' ? get(f, 'model') : '',
-          reasoning: provider === 'openai' ? get(f, 'reasoning') : '',
+          model: provider === 'none' ? '' : id,
+          reasoning:
+            patch && (provider === 'openai' || (byPlan && !available))
+              ? a.reasoning
+              : byPlan
+                ? effort
+                : '',
         })
       }}
     >
@@ -211,13 +349,51 @@ function AgentEditor({ agent: a, clone, close }: { agent?: Agent; clone: boolean
         <textarea name="description" defaultValue={a?.description} />
       </Field>
       <Field label={t('Провайдер', 'Provider')} full={false}>
-        <select name="provider" disabled={!!patch} value={provider} onChange={(e) => set(e.target.value)}>
+        <select
+          name="provider"
+          disabled={!!patch}
+          value={provider}
+          onChange={(e) => set(e.target.value)}
+        >
           <option value="none">{t('Без модели', 'No model')}</option>
           <option value="builtin">{t('Встроенный', 'Built-in')}</option>
           <option value="ollama">Ollama</option>
-          <option value="openai">OpenAI</option>
+          <option value="chatgpt_plan" disabled={!selectable('chatgpt_plan', connected)}>
+            {providerName('chatgpt_plan', t)}
+          </option>
+          <option value="codex" disabled={!selectable('codex', connected)}>
+            Codex
+          </option>
+          {provider === 'openai' && (
+            <option disabled value="openai">
+              {t('OpenAI API · отключён', 'OpenAI API · disabled')}
+            </option>
+          )}
         </select>
       </Field>
+      {byPlan && (
+        <>
+          <ModelFields
+            key={provider}
+            catalog={catalog}
+            locked={!!patch}
+            initialModel={provider === a?.provider ? a.model : undefined}
+            initialEffort={provider === a?.provider ? a.reasoning : undefined}
+          />
+          <UsageNotice provider={provider} />
+        </>
+      )}
+      {(!selectable('chatgpt_plan', connected) || !connected?.codex_available) && (
+        <small className="full">
+          {!selectable('chatgpt_plan', connected)
+            ? t(
+                'Для доступа к тарифу ChatGPT откройте «Подключения».',
+                'Open Connections to enable your ChatGPT plan.',
+              )
+            : t('Исполнитель Codex не настроен.', 'Codex worker not configured.')}
+        </small>
+      )}
+      {provider === 'openai' && <UsageNotice provider={provider} />}
       {provider === 'builtin' && (
         <Field label={t('Операция', 'Operation')} full={false}>
           <select name="model" disabled={!!patch} defaultValue={a?.model || 'digest'}>
@@ -229,7 +405,13 @@ function AgentEditor({ agent: a, clone, close }: { agent?: Agent; clone: boolean
       )}
       {model && (
         <Field label={t('Модель исполнителя', 'Worker model')} full={false}>
-          <input required name="model" disabled={!!patch} defaultValue={a?.model} />
+          <input
+            key={provider}
+            required
+            name="model"
+            disabled={!!patch}
+            defaultValue={a?.provider === provider ? a.model : ''}
+          />
         </Field>
       )}
       {patch && (
@@ -240,27 +422,27 @@ function AgentEditor({ agent: a, clone, close }: { agent?: Agent; clone: boolean
           )}
         </small>
       )}
-      {provider === 'openai' && (
-        <Field label={t('Рассуждение', 'Reasoning effort')}>
-          <select name="reasoning" defaultValue={a?.reasoning || 'auto'}>
-            {['auto', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh'].map((v) => (
-              <option key={v}>{v}</option>
-            ))}
-          </select>
-        </Field>
-      )}
       <Field label={t('Инструкции', 'Instructions')}>
         <textarea rows={4} name="instructions" defaultValue={a?.instructions} />
       </Field>
-      <Field
-        label={t('Параметры (JSON)', 'Configuration (JSON)')}
-        hint={t(
-          'Например, {"max_output_tokens":500}. Не вводите ключи API. Подключение провайдера и модель настраиваются отдельно на исполнителе.',
-          'Example: {"max_output_tokens":500}. Do not enter API keys. Configure provider access and model separately on the worker.',
-        )}
-      >
-        <textarea className="mono" rows={3} name="config" defaultValue={asText(a?.config || {})} />
-      </Field>
+      {tools && <ToolAccess key={provider} config={config} />}
+      {!byPlan && (
+        <Field
+          label={t('Параметры (JSON)', 'Configuration (JSON)')}
+          hint={t(
+            'Например, {"max_output_tokens":500}. Не вводите ключи API. Подключение провайдера и модель настраиваются отдельно на исполнителе.',
+            'Example: {"max_output_tokens":500}. Do not enter API keys. Configure provider access and model separately on the worker.',
+          )}
+        >
+          <textarea
+            key={provider}
+            className="mono"
+            rows={3}
+            name="config"
+            defaultValue={asText(advanced)}
+          />
+        </Field>
+      )}
       <Check
         label={t('Включён', 'Enabled')}
         name="enabled"
@@ -271,7 +453,7 @@ function AgentEditor({ agent: a, clone, close }: { agent?: Agent; clone: boolean
 }
 
 export function Agents() {
-  const { agents, t, projects, focus } = useApp()
+  const { agents, t, projects, focus, go } = useApp()
   const [edit, setEdit] = useState(focus),
     [clone, setClone] = useState(false)
   function open(id: string, copy = false) {
@@ -287,6 +469,7 @@ export function Agents() {
           'Enabled profiles do not imply a connected worker.',
         )}
       >
+        <button onClick={() => go('connections')}>{t('Подключения', 'Connections')}</button>
         <button className="primary" onClick={() => open('new')}>
           <Plus />
           {t('Новый агент', 'New agent')}
@@ -325,7 +508,7 @@ export function Agents() {
             <p className="clamp">{a.description || a.instructions || '—'}</p>
             <div className="grow" />
             <div className="pills">
-              {[a.provider, a.model, a.reasoning].filter(Boolean).map((x, i) => (
+              {[providerName(a.provider, t), a.model, a.reasoning].filter(Boolean).map((x, i) => (
                 <span key={i}>{x}</span>
               ))}
             </div>
@@ -334,8 +517,9 @@ export function Agents() {
         ))}
       </div>
       {!agents.length && <Empty title={t('Пока нет агентов', 'No agents yet')} />}
-      {edit && (edit === 'new' || agents.some((a) => a.id === edit)) && (
+      {edit && (edit === 'new' || edit === 'new-plan' || agents.some((a) => a.id === edit)) && (
         <AgentEditor
+          plan={edit === 'new-plan'}
           agent={agents.find((a) => a.id === edit)}
           clone={clone}
           close={() => setEdit(undefined)}

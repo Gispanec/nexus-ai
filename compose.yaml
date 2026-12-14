@@ -17,6 +17,11 @@ services:
     build: .
     environment:
       NEXUS_DB: /data/nexus.sqlite
+      NEXUS_BIND: "${NEXUS_BIND:-127.0.0.1}"
+      NEXUS_PORT: "${NEXUS_PORT:-8080}"
+      NEXUS_PLAN_DAILY_REQUESTS: "${NEXUS_PLAN_DAILY_REQUESTS:-24}"
+      NEXUS_PLAN_PROJECT_DAILY: "${NEXUS_PLAN_PROJECT_DAILY:-8}"
+      NEXUS_PLAN_CONCURRENCY: "${NEXUS_PLAN_CONCURRENCY:-2}"
       NEXUS_BACKUP_DIR: /data/backups
       NEXUS_OWNER_TOKEN: "${NEXUS_OWNER_TOKEN:?Set a random owner token in .env}"
       NEXUS_WORKER_TOKEN: "${NEXUS_WORKER_TOKEN:?Set a different worker token in .env}"

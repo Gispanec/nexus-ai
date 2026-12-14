@@ -46,6 +46,7 @@ export interface Task {
   result: unknown
   error: unknown
   partial: unknown
+  parent_id?: string | null
   review_note?: string
   worker_id?: string
 }
@@ -101,6 +102,9 @@ export interface Entry {
   updated_at: string
 }
 export interface Message {
+  dialog?: string
+  attachment?: { name: string; text: string }
+  task?: Pick<Task, 'id' | 'state' | 'result' | 'partial' | 'error'> | null
   id: string
   text: string
   agent_id?: string

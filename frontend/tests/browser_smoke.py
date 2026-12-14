@@ -18,7 +18,7 @@ from playwright.sync_api import sync_playwright
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def exercise(pw, url, token):
+def exercise(pw, url, token, _worker_token):
     browser = pw.chromium.launch(executable_path=os.getenv("NEXUS_TEST_CHROMIUM"))
     page = browser.new_page(viewport={"width": 1440, "height": 930})
     errors = []
@@ -173,7 +173,7 @@ def exercise(pw, url, token):
         browser.close()
 
 
-def run():
+def run(scenario=exercise):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -182,7 +182,7 @@ def run():
     with tempfile.TemporaryDirectory() as directory:
         env = {k: v for k, v in os.environ.items() if not k.startswith(("NEXUS_", "OPENAI_"))}
         env.update(PYTHONPATH=str(ROOT.parent / "backend"), PYTHONDONTWRITEBYTECODE="1",
-                   NEXUS_WORKER_TOKEN=worker_token, NEXUS_API_URL=url, NEXUS_POLL_SECONDS="0.2")
+                   NEXUS_WORKER_TOKEN=worker_token, NEXUS_API_URL=url, NEXUS_PORT=str(port), NEXUS_POLL_SECONDS="0.2")
         api = subprocess.Popen(
             [sys.executable, "-m", "uvicorn", "nexus.api:app", "--port", str(port), "--no-access-log"],
             env=dict(env, NEXUS_OWNER_TOKEN=owner_token, NEXUS_DB=str(Path(directory) / "test.sqlite")),
@@ -199,7 +199,7 @@ def run():
                 raise RuntimeError("test API did not start")
             worker = subprocess.Popen([sys.executable, "-m", "nexus.worker"], env=env)
             with sync_playwright() as pw:
-                exercise(pw, url, owner_token)
+                scenario(pw, url, owner_token, worker_token)
         finally:
             for process in (worker, api):
                 if process is not None:

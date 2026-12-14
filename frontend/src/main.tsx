@@ -17,6 +17,7 @@ import {
   Menu,
   MessageCircle,
   Moon,
+  Plug,
   RefreshCw,
   Search,
   Sun,
@@ -32,6 +33,7 @@ import { Failure, Loading, Modal, Workspace, request, useApp, useSource, type Pa
 import type { Agent, Hit, Project, Translate } from './domain'
 import { Dashboard, Events, Usage } from './Monitor'
 import { Agents, Projects, Teams } from './Catalog'
+import { Connections } from './Connections'
 import { Tasks } from './Tasks'
 import { Knowledge, Messages } from './Library'
 const Workflows = lazy(() => import('./Workflows'))
@@ -45,6 +47,7 @@ const pages: Record<Page, [LucideIcon, string, string]> = {
   teams: [UsersRound, 'Команды', 'Teams'],
   messages: [MessageCircle, 'Чат проекта', 'Project chat'],
   knowledge: [BookOpen, 'База знаний', 'Knowledge'],
+  connections: [Plug, 'Подключения', 'Connections'],
   events: [History, 'События', 'Events'],
   resources: [Gauge, 'Ресурсы', 'Resources'],
 }
@@ -266,7 +269,8 @@ function Desk({
       try {
         return await request<T>(token, path, method, body, signal)
       } catch (e) {
-        if ((e as Error).name === '401') signOut()
+        // Provider 401s are not a Nexus session expiry.
+        if ((e as Error).name === '401' && !path.startsWith('/connections/chatgpt/')) signOut()
         throw e
       }
     },
@@ -397,7 +401,7 @@ function DataDesk({
       </div>
       {nav(localPages)}
       <div className="caption">{t('Система', 'System')}</div>
-      {nav(['events', 'resources'])}
+      {nav(['connections', 'events', 'resources'])}
       <div className="grow" />
       <button onClick={signOut}>
         <LogOut />
@@ -414,6 +418,7 @@ function DataDesk({
     knowledge: Knowledge,
     messages: Messages,
     workflows: Workflows,
+    connections: Connections,
     events: Events,
     resources: Usage,
   }[page]
@@ -473,6 +478,9 @@ function DataDesk({
 
 function App() {
   const [token, login] = useState('')
+  const [callback, finish] = useState(() =>
+    new URLSearchParams(window.location.search).get('connection'),
+  )
   const signOut = useCallback(() => login(''), [])
   const [en, setEn] = useState(localStorage.getItem('nexus:lang') === 'en')
   const [dark, setDark] = useState(localStorage.getItem('nexus:theme') === 'dark')
@@ -498,6 +506,33 @@ function App() {
       </button>
     </>
   )
+  if (callback === 'updated' || callback === 'error')
+    return (
+      <main className="login">
+        <section className="panel stack">
+          <h2>
+            {callback === 'updated'
+              ? t('Вход через ChatGPT завершён', 'ChatGPT sign-in finished')
+              : t('Вход отменён или не удался', 'Sign-in cancelled or unsuccessful')}
+          </h2>
+          <p>
+            {t(
+              'Закройте эту вкладку и проверьте статус в разделе «Подключения» в исходной вкладке Nexus.',
+              'Close this tab and check Connections in the original Nexus tab.',
+            )}
+          </p>
+          <button
+            className="fit"
+            onClick={() => {
+              window.history.replaceState(null, '', '/')
+              finish(null)
+            }}
+          >
+            {t('Открыть Nexus здесь', 'Open Nexus here')}
+          </button>
+        </section>
+      </main>
+    )
   return token ? (
     <Desk t={t} token={token} dark={dark} signOut={signOut} options={options} />
   ) : (

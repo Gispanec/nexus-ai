@@ -1,5 +1,16 @@
 import { useEffect, useState } from 'react'
-import { ArrowLeft, Bot, Clock, GitBranch, Play, Plus, Save, Trash2, Workflow, Wrench } from 'lucide-react'
+import {
+  ArrowLeft,
+  Bot,
+  Clock,
+  GitBranch,
+  Play,
+  Plus,
+  Save,
+  Trash2,
+  Workflow,
+  Wrench,
+} from 'lucide-react'
 import {
   Background,
   Controls,
@@ -16,6 +27,8 @@ import {
 } from '@xyflow/react'
 import '@xyflow/react/dist/style.css'
 import './flow.css'
+import { isModel, usesPlan } from './connection'
+import { UsageNotice } from './Connections'
 import { asText, dateTime, short, type Dict } from './domain'
 import {
   agentKinds,
@@ -23,6 +36,7 @@ import {
   insertStep,
   kinds,
   nodeLabel,
+  peerReview,
   starter,
   toGraph,
   type Flow,
@@ -107,7 +121,7 @@ const edgeOptions = {
 
 function Parameters({ node, update }: { node: FlowNode; update: (node: FlowNode) => void }) {
   const { t } = useApp()
-  const agents = useProjectAgents().filter((a) => a.provider !== 'none')
+  const agents = useProjectAgents().filter((a) => !['none', 'openai'].includes(a.provider))
   const { kind, title, params: p } = node.data
   const text = (key: string, fallback = '') => String(p[key] ?? fallback)
   function change(values: Dict) {
@@ -157,16 +171,23 @@ function Parameters({ node, update }: { node: FlowNode; update: (node: FlowNode)
               <AgentOptions agents={agents} placeholder={t('Выберите агента', 'Select agent')} />
             </select>
           </Field>
+          <UsageNotice provider={agents.find((a) => a.id === text('agent_id'))?.provider} />
           <Field label={t('Инструкция или строка поиска', 'Prompt or search fragment')}>
             <textarea value={text('prompt')} onChange={(e) => change({ prompt: e.target.value })} />
           </Field>
           {number('priority', t('Приоритет', 'Priority'), 50, 0, 100)}
-          {number(
-            'max_attempts',
-            t('Попытки', 'Attempts'),
-            kind === 'retry' ? 3 : 1,
-            kind === 'retry' ? 2 : 1,
-            10,
+          {usesPlan(agents.find((a) => a.id === text('agent_id'))?.provider) ? (
+            <small>
+              {t('Одна попытка, только после согласования.', 'One attempt, only after approval.')}
+            </small>
+          ) : (
+            number(
+              'max_attempts',
+              t('Попытки', 'Attempts'),
+              kind === 'retry' ? 3 : 1,
+              kind === 'retry' ? 2 : 1,
+              10,
+            )
           )}
           {kind === 'loop' && number('count', t('Итерации', 'Iterations'), 2, 1, 20)}
         </>
@@ -206,7 +227,9 @@ function Parameters({ node, update }: { node: FlowNode; update: (node: FlowNode)
               <input
                 type={p.op === 'gt' ? 'number' : 'text'}
                 value={text('value')}
-                onChange={(e) => change({ value: p.op === 'gt' ? Number(e.target.value) : e.target.value })}
+                onChange={(e) =>
+                  change({ value: p.op === 'gt' ? Number(e.target.value) : e.target.value })
+                }
               />
             </Field>
           )}
@@ -230,7 +253,9 @@ function Parameters({ node, update }: { node: FlowNode; update: (node: FlowNode)
         </Field>
       )}
       {kind === 'parallel' && (
-        <small>{t('Нужны минимум два выходных соединения.', 'Connect at least two outgoing paths.')}</small>
+        <small>
+          {t('Нужны минимум два выходных соединения.', 'Connect at least two outgoing paths.')}
+        </small>
       )}
     </>
   )
@@ -336,7 +361,11 @@ function Canvas({
             mark(true)
           }}
         />
-        <button className="primary" disabled={busy || !name.trim() || (!!flow && !dirty)} onClick={save}>
+        <button
+          className="primary"
+          disabled={busy || !name.trim() || (!!flow && !dirty)}
+          onClick={save}
+        >
           <Save />
           {flow ? t('Сохранить версию', 'Save version') : t('Сохранить', 'Save')}
         </button>
@@ -365,7 +394,9 @@ function Canvas({
                 setEdges((old) =>
                   old.filter(
                     (e) =>
-                      !changes.some((c) => c.type === 'remove' && (c.id === e.source || c.id === e.target)),
+                      !changes.some(
+                        (c) => c.type === 'remove' && (c.id === e.source || c.id === e.target),
+                      ),
                   ),
                 )
               onNodesChange(changes)
@@ -447,7 +478,11 @@ function Canvas({
                     aria-label={t('Соединить с', 'Connect to')}
                     value=""
                     onChange={(e) =>
-                      connect(current.id, e.target.value, current.data.kind === 'condition' ? branch : null)
+                      connect(
+                        current.id,
+                        e.target.value,
+                        current.data.kind === 'condition' ? branch : null,
+                      )
                     }
                   >
                     <option value="">{t('Соединить с…', 'Connect to…')}</option>
@@ -598,11 +633,87 @@ function VersionList({ flow, restore }: { flow: Flow; restore: (g: Graph) => voi
   )
 }
 
+function PeerReviewTemplate({ close }: { close: () => void }) {
+  const { t, project, api, notice } = useApp()
+  const agents = useProjectAgents().filter((a) => a.enabled && isModel(a.provider) && a.model)
+  const labels = [
+    t('Исполнитель A', 'Worker A'),
+    t('Исполнитель B', 'Worker B'),
+    t('Проверяющий', 'Auditor'),
+  ]
+  const [ids, select] = useState(['', '', ''])
+  const online = ids.some((id) => usesPlan(agents.find((a) => a.id === id)?.provider))
+  return (
+    <Editor
+      title={t('Два решения и аудит', 'Two solutions and an audit')}
+      label={t('Сохранить без запуска', 'Save without running')}
+      blocked={agents.length < 3}
+      close={close}
+      submit={async (form) => {
+        const graph = peerReview(t, get(form, 'brief'), ids)
+        await api('/projects/' + project!.id + '/workflows', 'POST', { name: get(form, 'name'), graph })
+        notice(t('Процесс сохранён', 'Workflow saved'))
+      }}
+    >
+      <p className="full">
+        {t(
+          'После вашего согласования два агента независимо решают одну задачу. Третий сопоставляет оба ответа с заданием. Итог принимаете вы.',
+          'After your approval, two agents work independently. A third checks both answers against the brief. You review the result.',
+        )}
+      </p>
+      {agents.length < 3 ? (
+        <div className="full warn">
+          {t(
+            'Сначала включите три профиля с моделью для этого проекта в разделе «Агенты».',
+            'First enable three model profiles for this project under Agents.',
+          )}
+        </div>
+      ) : (
+        <>
+          <Field label={t('Название процесса', 'Workflow name')}>
+            <input
+              name="name"
+              required
+              maxLength={160}
+              defaultValue={t('Два решения и аудит', 'Two solutions and an audit')}
+            />
+          </Field>
+          <Field label={t('Общее задание', 'Shared brief')}>
+            <textarea name="brief" required maxLength={4000} rows={4} autoFocus />
+          </Field>
+          {labels.map((label, index) => (
+            <Field key={index} label={label}>
+              <select
+                value={ids[index]}
+                required
+                onChange={(e) => select(ids.map((id, i) => (i === index ? e.target.value : id)))}
+              >
+                <AgentOptions
+                  agents={agents.filter((a) => a.id === ids[index] || !ids.includes(a.id))}
+                  placeholder={t('Выберите агента', 'Select agent')}
+                />
+              </select>
+            </Field>
+          ))}
+          {online && <UsageNotice provider="chatgpt_plan" />}
+          <small className="full">
+            {t(
+              'Три задания для моделей. Аудитор получит исходный текст и оба ответа. Для каждого обращения через тариф ChatGPT нужно отдельное разрешение.',
+              'Three model tasks. The auditor receives the original brief and both answers. Each ChatGPT plan request requires separate approval.',
+            )}
+          </small>
+        </>
+      )}
+    </Editor>
+  )
+}
+
 export default function Workflows() {
   const { t, project, api, focus, refresh } = useApp()
   const { data, error } = useProjectSource<Flow[]>('workflows')
   const runs = useProjectSource<Run[]>('runs', 5000)
   const schedules = useProjectSource<Schedule[]>('schedules', 15000)
+  const [template, showTemplate] = useState(false)
   const [draft, setDraft] = useState<{ flow?: Flow; graph: Graph; restore: boolean }>()
   const [run, view] = useState('')
   const [version, setVersion] = useState<string>()
@@ -611,17 +722,38 @@ export default function Workflows() {
   const [busy, setBusy] = useState(false)
   const timer = schedules.data?.find((s) => s.workflow_id === schedule?.id)
   const agents = useProjectAgents()
-  const external = (flow: Flow) =>
-    flow.graph.nodes.some((n) => agents.some((a) => a.id === n.data?.agent_id && a.provider === 'openai'))
+  const providers = (flow: Flow) =>
+    new Set(flow.graph.nodes.map((node) => agents.find((a) => a.id === node.data?.agent_id)?.provider))
+  const warning = (flow: Flow) => {
+    const selected = providers(flow)
+    const plan = [...selected].some(usesPlan)
+    const paid = selected.has('openai')
+    return [
+      plan &&
+        t(
+          'Запросы могут израсходовать лимит ChatGPT или кредиты.',
+          'Requests may consume ChatGPT plan usage or credits.',
+        ),
+      paid &&
+        t(
+          'Платный API отключён. Замените старый профиль.',
+          'Paid API disabled. Replace the legacy profile.',
+        ),
+    ]
+      .filter(Boolean)
+      .join(' ')
+  }
   async function start(flow: Flow) {
     if (
       busy ||
-      (external(flow) &&
+      (warning(flow) &&
         !window.confirm(
-          t(
-            'Процесс может передать данные в OpenAI и вызвать расходы. Запустить?',
-            'This workflow may send data to OpenAI and incur charges. Start it?',
-          ),
+          warning(flow) +
+            ' ' +
+            t(
+              'Отправить данные в OpenAI и запустить процесс?',
+              'Send data to OpenAI and start the workflow?',
+            ),
         ))
     )
       return
@@ -652,6 +784,10 @@ export default function Workflows() {
   return (
     <>
       <PageHead title={t('Процессы', 'Workflows')} subtitle={project?.name}>
+        <button onClick={() => showTemplate(true)}>
+          <GitBranch />
+          {t('Два решения и аудит', 'Two solutions and an audit')}
+        </button>
         <button className="primary" onClick={() => setDraft({ graph: starter(t), restore: false })}>
           <Plus />
           {t('Новый процесс', 'New workflow')}
@@ -709,7 +845,10 @@ export default function Workflows() {
                   </small>
                 )}
                 {version === flow.id && (
-                  <VersionList flow={flow} restore={(graph) => setDraft({ flow, graph, restore: true })} />
+                  <VersionList
+                    flow={flow}
+                    restore={(graph) => setDraft({ flow, graph, restore: true })}
+                  />
                 )}
               </section>
             )
@@ -728,6 +867,7 @@ export default function Workflows() {
           ))}
         </section>
       </div>
+      {template && <PeerReviewTemplate close={() => showTemplate(false)} />}
       {schedule && (
         <Editor
           title={t('Периодический запуск', 'Periodic run')}
@@ -755,12 +895,13 @@ export default function Workflows() {
             label={t('Включить таймер', 'Enable schedule')}
             checked={!!timer?.enabled}
           />
-          {external(schedule) && (
+          {warning(schedule) && (
             <div className="full warn">
               {t(
-                'Автоматические запуски могут отправлять данные в OpenAI и вызывать расходы.',
-                'Automatic runs may send data to OpenAI and incur charges.',
+                'При каждом запуске данные могут уйти в OpenAI. ',
+                'Each run may send data to OpenAI. ',
               )}
+              {warning(schedule)}
             </div>
           )}
         </Editor>
